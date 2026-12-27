@@ -68,9 +68,17 @@ func TestQueueClaimIsExclusiveAndReappears(t *testing.T) {
 	require.ErrorIs(t, err, ErrQueueEmpty)
 
 	require.NoError(t, first.Ack(ctx))
+	// Ack 是"完成"，不是"释放"：元素成为墓碑，没有任何消费者能再领到它。
+	// （旧实现把这个墓碑当成"空闲"重新发出去，处理过的任务会被反复执行。）
+	_, err = queue.Claim(ctx, "worker-b")
+	require.ErrorIs(t, err, ErrQueueEmpty)
+
+	// 同一个 id 可以重新入队；再领到的 token 必须比上一次大（fencing 不回退）。
+	require.NoError(t, queue.Push(ctx, "job-1", "payload-2"))
 	again, err := queue.Claim(ctx, "worker-b")
 	require.NoError(t, err)
 	require.Equal(t, "job-1", again.ID)
+	require.Equal(t, "payload-2", again.Payload)
 	require.Greater(t, again.Token, first.Token)
 	require.NoError(t, again.Ack(ctx))
 }
