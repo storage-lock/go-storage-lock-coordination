@@ -3,6 +3,7 @@ package coordination
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -38,8 +39,30 @@ func (s *testMemoryStorage) Get(_ context.Context, id string) (string, error) {
 }
 func (s *testMemoryStorage) GetTime(context.Context) (time.Time, error) { return time.Now(), nil }
 func (s *testMemoryStorage) Close(context.Context) error                { return nil }
+
+// List 返回当前全部记录的可读快照。
+//
+// 曾经这里恒返回空切片：Queue/DelayedQueue 完全靠 List 扫描元素，空切片让
+// 它们在这套脚手架上"什么都看不到"，于是只能靠 Queue 自己的 memory 后端测试，
+// 所有 List 驱动的缺陷（顺序、前缀过滤、墓碑可见性）都测不出来。
+// 现在按真实存储的语义返回深拷贝，遍历不受调用方后续写入影响。
 func (s *testMemoryStorage) List(context.Context) (iterator.Iterator[*storage.LockInformation], error) {
-	return iterator.FromSlice([]*storage.LockInformation{}), nil
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ids := make([]string, 0, len(s.values))
+	for id := range s.values {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	snapshot := make([]*storage.LockInformation, 0, len(ids))
+	for _, id := range ids {
+		info, err := storage.LockInformationFromJsonString(s.values[id])
+		if err != nil {
+			return nil, err
+		}
+		snapshot = append(snapshot, info)
+	}
+	return iterator.FromSlice(snapshot), nil
 }
 func (s *testMemoryStorage) CreateWithVersion(_ context.Context, id string, _ storage.Version, info *storage.LockInformation) error {
 	s.mu.Lock()

@@ -103,14 +103,17 @@ func (r *RateLimiter) TryAcquire(ctx context.Context, n int64) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		state.tokens = refillTokens(state.tokens, state.since, now, r.options.TokensPerSecond, r.options.BurstCapacity)
+		state = r.alignFresh(state, now)
+		state.tokens, state.since = refillTokens(state.tokens, state.since, now, r.options.TokensPerSecond, r.options.BurstCapacity)
 		if state.tokens < n {
 			// 顺带把补充后的状态写回去（尽力而为），避免长时间无人消费时积累满桶不生效。
-			_ = r.commit(ctx, state, state.tokens, now)
+			// 写回时用的补充基准必须是"已结算到的整秒点"（state.since），
+			// 不能是 now —— 否则不足一秒的余量每轮都被清零，高频轮询下永远补不到令牌。
+			_ = r.commit(ctx, state, state.tokens, state.since)
 			return false, ErrNoTokens
 		}
 		next := state.tokens - n
-		if err := r.commit(ctx, state, next, now); err != nil {
+		if err := r.commit(ctx, state, next, state.since); err != nil {
 			if isRetryableRateErr(err) {
 				continue
 			}
@@ -134,11 +137,15 @@ func (r *RateLimiter) Refill(ctx context.Context, n int64) error {
 		if err != nil {
 			return err
 		}
+		state = r.alignFresh(state, now)
+		// 手动补充前先把按时间已积累的令牌结算进来，并且只结算整秒，
+		// 同样保留不足一秒的余量，避免手动补充顺手清掉时间余量。
+		state.tokens, state.since = refillTokens(state.tokens, state.since, now, r.options.TokensPerSecond, r.options.BurstCapacity)
 		next := state.tokens + n
 		if next > r.options.BurstCapacity {
 			next = r.options.BurstCapacity
 		}
-		if err := r.commit(ctx, state, next, now); err != nil {
+		if err := r.commit(ctx, state, next, state.since); err != nil {
 			if isRetryableRateErr(err) {
 				continue
 			}
@@ -158,11 +165,38 @@ func (r *RateLimiter) Tokens(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return refillTokens(state.tokens, state.since, now, r.options.TokensPerSecond, r.options.BurstCapacity), nil
+	state = r.alignFresh(state, now)
+	tokens, _ := refillTokens(state.tokens, state.since, now, r.options.TokensPerSecond, r.options.BurstCapacity)
+	return tokens, nil
 }
 
 // BucketID 返回桶对应的存储记录 ID。
 func (r *RateLimiter) BucketID() string { return "ratelimit-" + r.namespace }
+
+// alignFresh 给"桶记录不存在/基准时间缺失"的桶定初始状态。
+//
+// 为什么必须显式定，而不是留零值：零值 since 是公元 1 年，refillTokens 算出的
+// elapsed 是上千年，一次结算就把桶灌满，还会把 0293 年这种荒谬时间点写回存储
+// （T5 跨后端用例抓到的真实缺陷）。
+//
+// 初始状态按模式区分，与令牌桶的通用约定一致：
+//   - TokensPerSecond > 0：新桶是满桶（= BurstCapacity），允许一次完整突发；
+//   - TokensPerSecond == 0：纯手动模式，新桶为空，只能靠 Refill 注入。
+//
+// 基准时间用本次从存储读到的时间 now，而不是 time.Now()：多机时钟会偏，
+// 补充令牌必须按统一时钟计量。
+func (r *RateLimiter) alignFresh(state bucketState, now time.Time) bucketState {
+	if state.version != 0 && !state.since.IsZero() {
+		return state
+	}
+	state.since = now
+	if r.options.TokensPerSecond > 0 {
+		state.tokens = r.options.BurstCapacity
+	} else {
+		state.tokens = 0
+	}
+	return state
+}
 
 // bucketState 是解析后的桶状态。
 type bucketState struct {
@@ -186,11 +220,7 @@ func (r *RateLimiter) readState(ctx context.Context) (bucketState, error) {
 	if info == nil {
 		return bucketState{}, nil
 	}
-	state := bucketState{tokens: int64(info.LockCount), version: info.Version, since: info.LockBeginTime}
-	if state.since.IsZero() {
-		state.since = time.Now()
-	}
-	return state, nil
+	return bucketState{tokens: int64(info.LockCount), version: info.Version, since: info.LockBeginTime}, nil
 }
 
 func (r *RateLimiter) commit(ctx context.Context, state bucketState, nextTokens int64, now time.Time) error {
@@ -221,23 +251,30 @@ func rateOwnerID(owner string) string {
 }
 
 // refillTokens 把从 since 到 now 之间按 perSecond 产生的令牌累加进桶，且不超 cap。
-// 整数除法保证"每秒最多 perSecond 个令牌"的契约精确成立。
-func refillTokens(current int64, since, now time.Time, perSecond, cap int64) int64 {
+// 返回值 second 是"已结算到"的时间点：只把整秒部分计入令牌，不足一秒的余量
+// 留给下一次计算，不能把它丢掉。
+//
+// 为什么必须把余量留下：额度不足时 TryAcquire 会把补充后的状态回写存储，
+// 曾经这里回写时把 since 直接改成 now，几十毫秒一次的轮询永远攒不到一整秒，
+// 令牌永远补不进来，桶被无限期饿死（T5 跨后端用例抓到的真实缺陷）。
+// 现在回写的是 since + 已结算的整秒数，余量在多次轮询之间累积。
+func refillTokens(current int64, since, now time.Time, perSecond, cap int64) (tokens int64, second time.Time) {
 	if perSecond <= 0 {
-		return current
+		return current, since
 	}
 	elapsed := now.Sub(since)
 	if elapsed <= 0 {
-		return current
+		return current, since
 	}
-	add := (int64(elapsed) / int64(time.Second)) * perSecond
-	if add > 0 {
-		current += add
+	whole := int64(elapsed) / int64(time.Second)
+	if whole <= 0 {
+		return current, since
 	}
+	current += whole * perSecond
 	if current > cap {
 		current = cap
 	}
-	return current
+	return current, since.Add(time.Duration(whole) * time.Second)
 }
 
 func isRetryableRateErr(err error) bool {
