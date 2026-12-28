@@ -23,6 +23,9 @@
   `Peek` 还让"看一眼队列"不再产生副作用。
 - `AtomicLong.Set`：运维手动纠正计数器值（业务状态机仍应使用 `CompareAndSet`）。
 - `PendingItem` 补 JSON tag，便于直接输出给调用方解析。
+- `Semaphore.AdoptPermit(ctx, slotID, ownerID)` 与 `OnceTask.AdoptRun(ctx, owner)`：
+  从 `(slotID, owner)` / `(taskID, owner)` 重建句柄，不启 supervisor。给无状态
+  HTTP 服务端用——服务端不保存 `*Permit`/`*TaskRun`，只能让客户端带回凭证。
 
 ## v0.1.0
 _发布日期：2026-11-18_
