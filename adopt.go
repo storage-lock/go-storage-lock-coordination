@@ -111,4 +111,3 @@ func (t *OnceTask) AdoptRun(ctx context.Context, owner string) (*TaskRun, error)
 
 // RunOwner 返回这次执行权的持有者，用于把 TaskRun 编码成跨请求的 run_id。
 func (r *TaskRun) RunOwner() string { return r.Owner }
-
