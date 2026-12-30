@@ -3,14 +3,13 @@
 ## v0.3.1
 _发布日期：2026-12-30_
 
-
 ### 修复
 
 - 补齐 `go.mod` 里缺失的测试依赖（`go-leveldb-storage`、`go-redis-storage`、`go-memory-storage`）：
   此前 `GOWORK=off` 下 `go test ./...` 报 `no required module provides package
   github.com/storage-lock/go-leveldb-storage`（setup failed），CI 最近 4 次全红。
   同时 go-storage-lock 升到 v0.3.8、go-storage 升到 v0.2.0。
-
+- `go-redis-storage` 升到 v0.2.1（该版本修了 go-storage v0.2.0 的 `LeaseBinder` 测试引用）。
 
 ## v0.3.0
 _发布日期：2026-12-30_

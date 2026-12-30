@@ -51,6 +51,8 @@ github.com/storage-lock/go-memory-storage v0.1.0 h1:iK0qQTFofjUJnIHiqFSaWZutoOYy
 github.com/storage-lock/go-memory-storage v0.1.0/go.mod h1:4h4m+tnHjgTqhkCLuVYrMYvidiZaYKckrga3AP6lCl4=
 github.com/storage-lock/go-redis-storage v0.2.0 h1:k22HbKl9DXob0BZXeaNkzv5jaizN/EsL6SGD1uQCu7s=
 github.com/storage-lock/go-redis-storage v0.2.0/go.mod h1:iqd8CBTEi4PAs1oAwziw2xGWz7MncPw8/0gJOjkO3gs=
+github.com/storage-lock/go-redis-storage v0.2.1 h1:3hQOsD5xVHiRLf3B0yjc3vovLFeo004oRrWsZpFiih4=
+github.com/storage-lock/go-redis-storage v0.2.1/go.mod h1:/hNYxQMVMEn1qjnDRNg2zsX9C/hUZxiGeSTpeFlIbKM=
 github.com/storage-lock/go-storage v0.2.0 h1:PQKolbuJCJ85Kh3BZo0Bvzi50hT9BS7xJ/s/K/uyRAk=
 github.com/storage-lock/go-storage v0.2.0/go.mod h1:dadPDy/3aiXNNgGcbqOCZ48Bafo8tHQl3ybhwKZ4I0o=
 github.com/storage-lock/go-storage-events v0.0.8 h1:LEHEquFf7E+KhM/357w+nXY1/+N0EZeCiZMZhkMNQJI=
