@@ -3,7 +3,6 @@ package coordination
 import (
 	"context"
 	"errors"
-	"math"
 	"strings"
 	"time"
 
@@ -55,6 +54,8 @@ type RateLimiter struct {
 	storage   storage.Storage
 	namespace string
 	options   RateLimiterOptions
+	// pause 在 CAS 冲突重试之间插入退避，避免故障后端被无节制地重放请求。
+	pause retryPause
 }
 
 // NewRateLimiter 创建分布式令牌桶限流器。namespace 是全集群共享的桶名。
@@ -95,6 +96,9 @@ func (r *RateLimiter) TryAcquire(ctx context.Context, n int64) (bool, error) {
 		return false, ErrInvalidRateLimit
 	}
 	for {
+		if err := retryGate(ctx, &r.pause); err != nil {
+			return false, err
+		}
 		state, err := r.readState(ctx)
 		if err != nil {
 			return false, err
@@ -115,10 +119,12 @@ func (r *RateLimiter) TryAcquire(ctx context.Context, n int64) (bool, error) {
 		next := state.tokens - n
 		if err := r.commit(ctx, state, next, state.since); err != nil {
 			if isRetryableRateErr(err) {
+				retryBump(&r.pause)
 				continue
 			}
 			return false, err
 		}
+		retryDone(&r.pause)
 		return true, nil
 	}
 }
@@ -129,6 +135,9 @@ func (r *RateLimiter) Refill(ctx context.Context, n int64) error {
 		return ErrInvalidRateLimit
 	}
 	for {
+		if err := retryGate(ctx, &r.pause); err != nil {
+			return err
+		}
 		state, err := r.readState(ctx)
 		if err != nil {
 			return err
@@ -147,10 +156,12 @@ func (r *RateLimiter) Refill(ctx context.Context, n int64) error {
 		}
 		if err := r.commit(ctx, state, next, state.since); err != nil {
 			if isRetryableRateErr(err) {
+				retryBump(&r.pause)
 				continue
 			}
 			return err
 		}
+		retryDone(&r.pause)
 		return nil
 	}
 }
@@ -235,9 +246,9 @@ func (r *RateLimiter) commit(ctx context.Context, state bucketState, nextTokens 
 		info.Version = 1
 		return r.storage.CreateWithVersion(ctx, r.BucketID(), 1, info)
 	}
-	nextVersion := state.version + 1
-	if nextVersion == math.MaxUint64 {
-		nextVersion = 1
+	nextVersion, err := bumpVersion(state.version)
+	if err != nil {
+		return err
 	}
 	info.Version = nextVersion
 	return r.storage.UpdateWithVersion(ctx, r.BucketID(), state.version, nextVersion, info)

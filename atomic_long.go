@@ -3,7 +3,6 @@ package coordination
 import (
 	"context"
 	"errors"
-	"math"
 	"strings"
 	"time"
 
@@ -25,6 +24,8 @@ var (
 type AtomicLong struct {
 	storage   storage.Storage
 	namespace string
+	// pause 在 CAS 冲突重试之间插入退避，避免故障后端被无节制地重放请求。
+	pause retryPause
 }
 
 // NewAtomicLong 创建分布式原子计数器。namespace 是全集群共享的计数名。
@@ -73,6 +74,9 @@ func (c *AtomicLong) GetAndDecrement(ctx context.Context) (int64, error) {
 // AddAndGet 加上 delta 并返回新值。
 func (c *AtomicLong) AddAndGet(ctx context.Context, delta int64) (int64, error) {
 	for {
+		if err := retryGate(ctx, &c.pause); err != nil {
+			return 0, err
+		}
 		value, version, since, err := c.readState(ctx)
 		if err != nil {
 			return 0, err
@@ -80,10 +84,12 @@ func (c *AtomicLong) AddAndGet(ctx context.Context, delta int64) (int64, error) 
 		next := value + delta
 		if err := c.write(ctx, version, next, since); err != nil {
 			if isRetryableRateErr(err) {
+				retryBump(&c.pause)
 				continue
 			}
 			return 0, err
 		}
+		retryDone(&c.pause)
 		return next, nil
 	}
 }
@@ -98,10 +104,12 @@ func (c *AtomicLong) GetAndAdd(ctx context.Context, delta int64) (int64, error) 
 		next := value + delta
 		if err := c.write(ctx, version, next, since); err != nil {
 			if isRetryableRateErr(err) {
+				retryBump(&c.pause)
 				continue
 			}
 			return 0, err
 		}
+		retryDone(&c.pause)
 		return value, nil
 	}
 }
@@ -112,16 +120,21 @@ func (c *AtomicLong) GetAndAdd(ctx context.Context, delta int64) (int64, error) 
 // 业务代码里做状态机守卫请用 CompareAndSet——Set 会覆盖掉并发写入。
 func (c *AtomicLong) Set(ctx context.Context, value int64) error {
 	for {
+		if err := retryGate(ctx, &c.pause); err != nil {
+			return err
+		}
 		_, version, since, err := c.readState(ctx)
 		if err != nil {
 			return err
 		}
 		if err := c.write(ctx, version, value, since); err != nil {
 			if isRetryableRateErr(err) {
+				retryBump(&c.pause)
 				continue
 			}
 			return err
 		}
+		retryDone(&c.pause)
 		return nil
 	}
 }
@@ -129,6 +142,9 @@ func (c *AtomicLong) Set(ctx context.Context, value int64) error {
 // CompareAndSet 仅当当前值等于 expect 时更新为 update，返回是否成功。
 func (c *AtomicLong) CompareAndSet(ctx context.Context, expect, update int64) (bool, error) {
 	for {
+		if err := retryGate(ctx, &c.pause); err != nil {
+			return false, err
+		}
 		value, version, since, err := c.readState(ctx)
 		if err != nil {
 			return false, err
@@ -138,10 +154,12 @@ func (c *AtomicLong) CompareAndSet(ctx context.Context, expect, update int64) (b
 		}
 		if err := c.write(ctx, version, update, since); err != nil {
 			if isRetryableRateErr(err) {
+				retryBump(&c.pause)
 				continue
 			}
 			return false, err
 		}
+		retryDone(&c.pause)
 		return true, nil
 	}
 }
@@ -149,6 +167,9 @@ func (c *AtomicLong) CompareAndSet(ctx context.Context, expect, update int64) (b
 // Reset 把计数值归零。
 func (c *AtomicLong) Reset(ctx context.Context) error {
 	for {
+		if err := retryGate(ctx, &c.pause); err != nil {
+			return err
+		}
 		_, version, since, err := c.readState(ctx)
 		if err != nil {
 			return err
@@ -158,10 +179,12 @@ func (c *AtomicLong) Reset(ctx context.Context) error {
 		}
 		if err := c.write(ctx, version, 0, since); err != nil {
 			if isRetryableRateErr(err) {
+				retryBump(&c.pause)
 				continue
 			}
 			return err
 		}
+		retryDone(&c.pause)
 		return nil
 	}
 }
@@ -200,9 +223,9 @@ func (c *AtomicLong) write(ctx context.Context, version storage.Version, value i
 		info.Version = 1
 		return c.storage.CreateWithVersion(ctx, c.CounterID(), 1, info)
 	}
-	next := version + 1
-	if next == math.MaxUint64 {
-		next = 1
+	next, err := bumpVersion(version)
+	if err != nil {
+		return err
 	}
 	info.Version = next
 	return c.storage.UpdateWithVersion(ctx, c.CounterID(), version, next, info)

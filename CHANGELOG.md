@@ -1,5 +1,27 @@
 # Changelog
 
+## 未发布
+_目标版本：v0.3.3_
+
+### 修复
+
+- **可过期许可（`PermitTTL > 0`）在持有期间不续租，同一 slot 出现两个持有者**：
+  此前 `ttl > 0` 只启 `startExpiryWatcher`、不启 supervisor，只要 `PermitTTL`
+  大于 `LockOptions.LeaseExpireAfter`，底层租约就会先于 TTL 失效，别的客户端能
+  合法抢到同一个 slot，而原持有者的 `Lost()` 永不关闭。现在两种许可都启 supervisor，
+  TTL 模式叠加 watcher，watcher 到点先停续租再释放（`TestExpirablePermitKeepsLeaseUntilTTL`）。
+- **`RateLimiter` / `AtomicLong` 在持续版本冲突下无限重试**：CAS 循环没有 ctx 检查、
+  没有退避，实测 3 秒重试 660 万次且 ctx 到期也不返回。现在每轮检查 ctx，
+  并按连续冲突次数做指数退避（200µs 起、封顶 25ms、±25% 抖动），成功后清零
+  （`t2_cas_retry_test.go`）。
+- **版本号耗尽回绕**：`RateLimiter` / `AtomicLong` 在 `Version == math.MaxUint64`
+  时把版本回绕成 1 继续写，与核心库 `ErrVersionExhausted` 的约定相反，打断
+  fencing 顺序。现在统一走 `bumpVersion`，返回 `ErrVersionExhausted` 且记录不动
+  （`t2_version_exhaustion_test.go`）。
+- 新增 `docs/audits/2027-01-02-coordination-failure-paths.md`：13 条异常路径逐条
+  给出复现命令与判定，并列出 3 条已知遗留。
+
+
 ## v0.3.2
 _发布日期：2027-01-01_
 

@@ -134,11 +134,14 @@ func (s *Semaphore) tryAcquire(ctx context.Context) (*Permit, error) {
 			acquiredAt:   time.Now(),
 			lost:         make(chan struct{}), done: make(chan struct{}),
 		}
-		// 普通许可：supervisor 持续续租，持有者不释放就一直占着。
-		// 可过期许可（PermitTTL>0）：不续租，到期由 watcher 主动释放。
-		if permit.ttl <= 0 {
-			permit.startSupervisor()
-		} else {
+		// 两种许可在有效期内都要续租：
+		//   - 普通许可（PermitTTL<=0）：supervisor 一直续租，持有者不释放就一直占着；
+		//   - 可过期许可（PermitTTL>0）：在 TTL 内续租，到期由 watcher 主动释放。
+		// 可过期许可若完全不续租，只要 PermitTTL 大于 LockOptions.LeaseExpireAfter，
+		// 底层租约会先于 TTL 失效，别的客户端能合法抢到同一个 slot，而持有者的
+		// Lost() 永不关闭 —— 同一个 slot 上出现两个持有者。
+		permit.startSupervisor()
+		if permit.ttl > 0 {
 			permit.startExpiryWatcher(permit.ttl)
 		}
 		return permit, nil
@@ -287,7 +290,8 @@ func (p *Permit) startSupervisor() {
 }
 
 // startExpiryWatcher 在 ttl 到期后主动释放许可占用的 slot。
-// 只在可过期许可（PermitTTL > 0）上启动。
+// 只在可过期许可（PermitTTL > 0）上启动；与 supervisor 并行，到点后由它
+// 先关 done 停掉续租，再释放 slot。
 func (p *Permit) startExpiryWatcher(ttl time.Duration) {
 	go func() {
 		timer := time.NewTimer(ttl)
@@ -303,12 +307,18 @@ func (p *Permit) startExpiryWatcher(ttl time.Duration) {
 			}
 			p.released = true
 			p.mu.Unlock()
+			// 先停续租再释放：done 关闭后 supervisor 不会在同一 slot 上再续一次，
+			// 释放失败也不会把已让出的 slot 续回来。
 			p.doneOnce.Do(func() { close(p.done) })
 			// 主动释放，让出 slot；尽力而为，失败也无妨（锁租约兜底）。
 			_ = p.lock.UnLock(context.Background(), p.ownerID)
 		}
 	}()
 }
+
+// RenewalInterval 返回许可的内部续租周期。可过期许可在 TTL 内按此周期续租，
+// 该周期由 LeaseExpireAfter 推导（租约的 1/3），可由调用方用于判断续租是否够密。
+func (p *Permit) RenewalInterval() time.Duration { return p.renewalInterval() }
 
 func (p *Permit) renewalInterval() time.Duration {
 	if p.refreshEvery > 0 {
